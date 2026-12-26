@@ -469,3 +469,92 @@ def test_portrait_effective_height_is_short_side(download, info):
     assert summary["resolution"] == "720x1280"
     picked = download.pick_video_format({"formats": [reel]}, 720)
     assert picked["format_id"] == "reel"
+
+
+# ---------------------------------------------------------------------------
+# YouTube player-client fallback (bot-block on datacenter IP)
+# ---------------------------------------------------------------------------
+def test_youtube_fallback_order_and_first_success(shared, monkeypatch):
+    calls = []
+
+    def fake_once(url, client=None):
+        calls.append(client)
+        if client in ("default", "ios_producer"):
+            raise Exception("Sign in to confirm you're not a bot")
+        return {"id": "ok", "client": client}
+
+    monkeypatch.setattr(shared, "_extract_once", fake_once)
+    result = shared._extract(YT_URL)
+    assert calls == ["default", "ios_producer", "android_vr"]
+    assert result["client"] == "android_vr"
+
+
+def test_youtube_fallback_all_clients_fail(shared, monkeypatch):
+    calls = []
+
+    def fake_once(url, client=None):
+        calls.append(client)
+        raise Exception("Sign in to confirm you're not a bot")
+
+    monkeypatch.setattr(shared, "_extract_once", fake_once)
+    with pytest.raises(Exception, match="not a bot"):
+        shared._extract(YT_URL)
+    assert calls == list(shared.YOUTUBE_CLIENTS)
+    # extract_info maps the final failure to a clean human 503.
+    with pytest.raises(shared.ApiError) as excinfo:
+        shared.extract_info(YT_URL)
+    assert excinfo.value.code == "platform_blocked"
+    assert "not a problem with your link" in excinfo.value.message
+
+
+def test_youtube_fallback_stops_on_terminal_error(shared, monkeypatch):
+    calls = []
+
+    def fake_once(url, client=None):
+        calls.append(client)
+        raise Exception("This is a private video")
+
+    monkeypatch.setattr(shared, "_extract_once", fake_once)
+    with pytest.raises(Exception, match="private"):
+        shared._extract(YT_URL)
+    assert calls == ["default"]  # no budget burned on other clients
+
+
+def test_non_youtube_single_attempt_no_client(shared, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        shared, "_extract_once",
+        lambda url, client=None: calls.append(client) or {"id": "ig"})
+    assert shared._extract("https://www.instagram.com/reel/abc/") == {"id": "ig"}
+    assert calls == [None]
+
+
+def test_youtube_clients_are_supported_names(shared):
+    # yt-dlp 2026.12.12 INNERTUBE_CLIENTS keys (+ the 'default' alias).
+    assert shared.YOUTUBE_CLIENTS == (
+        "default", "ios_producer", "android_vr", "android",
+        "ios", "tv", "mweb", "web_safari",
+    )
+    assert shared.EXTRACT_TIMEOUT < 30  # inside Vercel maxDuration
+    assert shared.YOUTUBE_ATTEMPT_TIMEOUT <= shared.EXTRACT_TIMEOUT
+
+
+def test_has_usable_format_rejects_storyboards(shared):
+    storyboards = {"formats": [
+        _fmt(format_id="sb0", ext="mhtml", height=90, width=160,
+             vcodec="none", acodec="none"),
+        _fmt(format_id="sb1", ext="jpg", height=180, width=320,
+             vcodec="none", acodec="none"),
+    ]}
+    assert shared._has_usable_format(storyboards) is False
+    assert shared._has_usable_format({"formats": [_fmt(height=360)]}) is True
+    audio = {"formats": [_fmt(ext="m4a", height=None, width=None,
+                              vcodec="none", abr=128.0)]}
+    assert shared._has_usable_format(audio) is True
+
+
+def test_map_format_not_available_is_platform_blocked(shared):
+    err = shared.map_extract_error(
+        Exception("ERROR: Requested format is not available"), YT_URL)
+    assert err.code == "platform_blocked"
+    assert err.status == 503
