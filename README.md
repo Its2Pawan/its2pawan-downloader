@@ -379,8 +379,13 @@ Its limits are real and are not hidden anywhere in the UI or API:
 - **Platform bot-checks can block it.** Serverless egress IPs are shared and
   datacenter ranges are frequently challenged: YouTube in particular may
   answer "sign in to confirm you are not a bot", and Instagram/Facebook may
-  demand login. Lite mode has no cookies and no bypass of any kind, so such
-  links fail with a clean `503 platform_blocked` message instead of a file.
+  demand login. For YouTube, lite mode automatically retries several
+  legitimate yt-dlp player clients (`default`, `ios_producer`,
+  `android_vr`, `android`, `ios`, `tv`, `mweb`, `web_safari`) inside the
+  serverless time budget. Lite mode has no cookies and no bypass of any
+  kind, so if every client is bot-checked the link fails with a clean
+  `503 platform_blocked` message instead of a file. That is the server IP
+  being blocked, not a problem with the link.
   The same link may work in Docker full mode from a different IP, or not at
   all if the platform insists on login — private, login-walled and
   DRM-protected media is never bypassed in either mode.
@@ -586,7 +591,7 @@ its2pawan-downloader/
 | `429 Too many requests` | Per-IP rate limit; wait for `Retry-After` or raise `RATE_LIMIT_REQUESTS`. |
 | `409 File is not ready` | Job not `done` yet — keep polling `GET /api/jobs/{id}`. |
 | Download works locally, fails or is limited on Vercel | Expected lite-mode limits: no queue/merge/MP3 conversion on serverless. Use Docker full mode for those (see Deployment). |
-| `503 platform_blocked` / "not a bot" on Vercel | The platform (often YouTube) is bot-checking the serverless IP or demanding login. No cookies or bypass exist in lite mode; try another public link, retry later, or use the Docker backend from a different IP. |
+| `503 platform_blocked` / "not a bot" on Vercel | The platform (often YouTube) is bot-checking the serverless IP or demanding login. No cookies or bypass exist in lite mode; all legit player clients were already retried; another YouTube link will likely fail the same way. Use the Docker backend from a different IP (verify extraction from that host first — a VPS IP can be blocked too). |
 | Audio file is m4a/webm, not MP3, on Vercel | Lite mode cannot convert audio (no ffmpeg); `mp3-*` picks native audio near that bitrate. True MP3 needs Docker full mode. |
 | Live site does not show the latest change | Vercel tracks the fork: sync the fork and redeploy (see the fork sync note in Deployment). |
 | MP3/merge fails locally | `ffmpeg` not on PATH. Install it, or use the Docker image which includes it. |
