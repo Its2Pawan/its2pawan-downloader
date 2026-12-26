@@ -43,8 +43,22 @@ PLATFORM_NAMES = {
     "dailymotion.com": "Dailymotion", "twitch.tv": "Twitch",
     "reddit.com": "Reddit",
 }
-SOCKET_TIMEOUT = 8          # per-connection yt-dlp timeout (seconds)
-EXTRACT_TIMEOUT = 25        # whole-extract guard; set function maxDuration >= 30
+SOCKET_TIMEOUT = 4          # per-connection yt-dlp timeout (seconds)
+EXTRACT_TIMEOUT = 24        # whole-extract guard; function maxDuration is 30
+YOUTUBE_ATTEMPT_TIMEOUT = 7  # per player-client try, inside EXTRACT_TIMEOUT
+# yt-dlp 2026.12.12 supported player_client values, best-first for a
+# datacenter IP with no JS runtime and no cookies/PO token: default
+# (visionos JS-less), android_vr (progressive), ios_producer (no PO token
+# required), then the remaining legit clients. One client bot-blocked ->
+# next client; never cookies/login/PO-token bypass.
+YOUTUBE_CLIENTS = (
+    "default", "ios_producer", "android_vr", "android",
+    "ios", "tv", "mweb", "web_safari",
+)
+_YOUTUBE_HOSTS = ("youtube.com", "youtu.be")
+# Failures another player client cannot fix: stop instead of burning budget.
+_TERMINAL_CODES = {"private_media", "drm_protected", "media_unavailable",
+                   "unsupported_url", "no_media"}
 MAX_BODY_BYTES = 16 * 1024
 RATE_LIMIT, RATE_WINDOW = 30, 60  # per IP, best-effort per warm instance
 
@@ -133,7 +147,32 @@ class _SilentLogger:
     def error(self, msg): pass
 
 
-def _extract(url: str) -> dict:
+def _is_youtube(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in _YOUTUBE_HOSTS)
+
+
+def _has_usable_format(info: dict) -> bool:
+    """True if a direct format exists that info/download can actually use.
+
+    Some YouTube clients return only storyboard thumbnails once PO-token /
+    JS-signature formats are skipped; that is not a usable success.
+    """
+    for fmt in info.get("formats") or []:
+        if not fmt.get("url") or fmt.get("protocol") not in (None, "http", "https"):
+            continue
+        if fmt.get("ext") in ("mhtml", "jpg", "png", "webp") or fmt.get("has_drm"):
+            continue
+        height, width = fmt.get("height"), fmt.get("width")
+        effective = min(width, height) if width and height else height
+        if effective and effective >= 144:
+            return True
+        if fmt.get("vcodec") == "none" and (fmt.get("abr") or fmt.get("tbr")):
+            return True
+    return bool(info.get("url"))
+
+
+def _extract_once(url: str, client: str | None = None) -> dict:
     import yt_dlp  # deferred: keeps cold start + unit tests light
 
     opts = {
@@ -142,12 +181,14 @@ def _extract(url: str) -> dict:
         "noplaylist": True,
         "skip_download": True,
         "socket_timeout": SOCKET_TIMEOUT,
-        "retries": 0,  # fail fast + clean error beats a 25s hang
+        "retries": 0,  # fail fast + clean error beats a hang
         "extractor_retries": 0,
         "logger": _SilentLogger(),
         "nocheckcertificate": False,
-        # No cookiefile / username / password: public links only, no bypass.
+        # No cookiefile / username / password / PO token: public links only.
     }
+    if client:
+        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
@@ -157,7 +198,38 @@ def _extract(url: str) -> dict:
         if not entries:
             raise ApiError(422, "no_media", "That playlist/link has no playable media.")
         info = entries[0]
+    if client and not _has_usable_format(info):
+        raise ApiError(503, "platform_blocked",
+                       "YouTube returned no usable format for this server.")
     return info
+
+
+def _extract(url: str) -> dict:
+    """Single extract; YouTube tries each player client until one works."""
+    if not _is_youtube(url):
+        return _extract_once(url)
+    deadline = time.monotonic() + EXTRACT_TIMEOUT
+    last_error: Exception | None = None
+    for client in YOUTUBE_CLIENTS:
+        remaining = deadline - time.monotonic()
+        if remaining < 1.5:
+            break
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            return pool.submit(_extract_once, url, client).result(
+                timeout=min(YOUTUBE_ATTEMPT_TIMEOUT, remaining))
+        except FutureTimeout as exc:
+            last_error = exc
+        except Exception as exc:  # bot-block / format / network: next client
+            last_error = exc
+            if map_extract_error(exc, url).code in _TERMINAL_CODES:
+                raise
+        finally:
+            pool.shutdown(wait=False)
+    if last_error is not None:
+        raise last_error
+    raise ApiError(503, "upstream_timeout",
+                   "YouTube took too long to respond. Please try again.")
 
 
 def map_extract_error(exc: Exception, url: str) -> ApiError:
@@ -180,9 +252,11 @@ def map_extract_error(exc: Exception, url: str) -> ApiError:
     )):
         return ApiError(
             503, "platform_blocked",
-            f"{platform} is asking the server to log in or is blocking automated "
-            "requests right now, so this link could not be fetched. Please try "
-            "again later or use another public link.",
+            f"{platform} is bot-checking this server's IP and asking it to "
+            "sign in, so the link could not be fetched here even though it "
+            "may be public. This is not a problem with your link; please do "
+            "not share login or cookies. Other supported sites may still "
+            "work, and YouTube needs the full Docker/VPS backend.",
         )
     if any(k in text for k in (
         "unavailable", "removed", "deleted", "does not exist", "not found",
@@ -190,10 +264,19 @@ def map_extract_error(exc: Exception, url: str) -> ApiError:
     )):
         return ApiError(404, "media_unavailable",
                         "That media is unavailable, removed, or the link is wrong.")
+    if "requested format is not available" in text or "no video formats" in text:
+        return ApiError(
+            503, "platform_blocked",
+            f"{platform} returned no usable format for this server "
+            "(its IP/client is restricted). This is not a problem with "
+            "your link; please do not share login or cookies. YouTube "
+            "needs the full Docker/VPS backend.",
+        )
     if any(k in text for k in ("unsupported url", "no suitable extractor")):
         return ApiError(422, "unsupported_url",
                         "That link type is not supported. Try a direct public post/video link.")
-    if any(k in text for k in ("timed out", "timeout", "connection", "network", "temporarily")):
+    if any(k in text for k in ("timed out", "timeout", "connection", "network", "temporarily",
+        "ssl", "certificate")):
         return ApiError(503, "upstream_timeout",
                         f"{platform} took too long to respond. Please try again.")
     return ApiError(503, "extract_failed",
